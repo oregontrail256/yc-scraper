@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>YC Batch Scraper</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; max-width: 1200px; margin: 0 auto; padding: 20px; background: #f5f5f5; }
+    h1 { margin-bottom: 8px; }
+    .subtitle { color: #666; margin-bottom: 20px; }
+    .input-row { display: flex; gap: 10px; margin-bottom: 20px; }
+    input[type="text"] { flex: 1; padding: 10px 14px; border: 1px solid #ccc; border-radius: 6px; font-size: 14px; }
+    button { padding: 10px 20px; background: #f26522; color: white; border: none; border-radius: 6px; font-size: 14px; cursor: pointer; }
+    button:hover { background: #d4551a; }
+    button:disabled { background: #ccc; cursor: not-allowed; }
+    #status { margin-bottom: 10px; color: #555; }
+    .progress-bar { width: 100%; height: 6px; background: #ddd; border-radius: 3px; margin-bottom: 20px; display: none; }
+    .progress-bar .fill { height: 100%; background: #f26522; border-radius: 3px; transition: width 0.3s; }
+    #csv-output { width: 100%; min-height: 200px; font-family: monospace; font-size: 12px; padding: 10px; border: 1px solid #ccc; border-radius: 6px; background: white; display: none; white-space: pre; overflow-x: auto; }
+    .copy-btn { margin-bottom: 10px; display: none; }
+    .hint { font-size: 12px; color: #888; margin-top: 4px; }
+  </style>
+</head>
+<body>
+  <h1>YC Batch Scraper</h1>
+  <p class="subtitle">Scrape YC batch companies and evaluate them against the Mythos investment framework</p>
+
+  <div class="input-row">
+    <input type="text" id="url" placeholder="https://www.ycombinator.com/companies?batch=W25" />
+    <button id="scrape-btn" onclick="startScrape()">Scrape</button>
+  </div>
+
+  <div id="status"></div>
+  <div class="progress-bar" id="progress-bar"><div class="fill" id="progress-fill"></div></div>
+
+  <button class="copy-btn" id="copy-btn" onclick="copyCSV()">Copy CSV to Clipboard</button>
+  <textarea id="csv-output" readonly></textarea>
+  <p class="hint" id="hint" style="display:none">Tip: Select all text in the box above, copy, and paste directly into Google Sheets. It will auto-parse into columns.</p>
+
+  <script>
+    async function startScrape() {
+      const url = document.getElementById('url').value.trim();
+      if (!url) return alert('Please enter a URL');
+
+      const btn = document.getElementById('scrape-btn');
+      const status = document.getElementById('status');
+      const progressBar = document.getElementById('progress-bar');
+      const progressFill = document.getElementById('progress-fill');
+      const csvOutput = document.getElementById('csv-output');
+      const copyBtn = document.getElementById('copy-btn');
+      const hint = document.getElementById('hint');
+
+      btn.disabled = true;
+      status.textContent = 'Starting...';
+      progressBar.style.display = 'block';
+      progressFill.style.width = '0%';
+      csvOutput.style.display = 'none';
+      copyBtn.style.display = 'none';
+      hint.style.display = 'none';
+
+      try {
+        const response = await fetch('/api/scrape', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url }),
+        });
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+
+          for (const line of lines) {
+            if (!line.startsWith('data: ')) continue;
+            const data = JSON.parse(line.slice(6));
+
+            if (data.type === 'status' || data.type === 'progress') {
+              status.textContent = data.message;
+              if (data.total) {
+                progressFill.style.width = `${(data.current / data.total) * 100}%`;
+              }
+            } else if (data.type === 'complete') {
+              status.textContent = `Done! ${data.count} companies exported.`;
+              progressFill.style.width = '100%';
+              csvOutput.value = data.csv;
+              csvOutput.style.display = 'block';
+              copyBtn.style.display = 'inline-block';
+              hint.style.display = 'block';
+            } else if (data.type === 'error') {
+              status.textContent = 'Error: ' + data.message;
+            }
+          }
+        }
+      } catch (err) {
+        status.textContent = 'Error: ' + err.message;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function copyCSV() {
+      const csvOutput = document.getElementById('csv-output');
+      csvOutput.select();
+      document.execCommand('copy');
+      document.getElementById('copy-btn').textContent = 'Copied!';
+      setTimeout(() => {
+        document.getElementById('copy-btn').textContent = 'Copy CSV to Clipboard';
+      }, 2000);
+    }
+  </script>
+</body>
+</html>
