@@ -291,7 +291,7 @@ app.post('/api/scrape', async (req, res) => {
     // Step 5: Evaluate companies with Claude
     send({ type: 'status', message: 'Evaluating companies against investment framework...' });
 
-    const evalBatchSize = 5;
+    const evalBatchSize = 20;
     for (let i = 0; i < companies.length; i += evalBatchSize) {
       const batch = companies.slice(i, i + evalBatchSize);
       const evals = await Promise.all(
