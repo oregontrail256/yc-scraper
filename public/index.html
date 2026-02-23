@@ -20,6 +20,13 @@
     #csv-output { width: 100%; min-height: 200px; font-family: monospace; font-size: 12px; padding: 10px; border: 1px solid #ccc; border-radius: 6px; background: white; display: none; white-space: pre; overflow-x: auto; }
     .copy-btn { margin-bottom: 10px; display: none; }
     .hint { font-size: 12px; color: #888; margin-top: 4px; }
+    h2 { margin-top: 30px; margin-bottom: 10px; }
+    table { width: 100%; border-collapse: collapse; background: white; border-radius: 6px; overflow: hidden; }
+    th, td { padding: 8px 12px; text-align: left; border-bottom: 1px solid #eee; font-size: 14px; }
+    th { background: #f9f9f9; font-weight: 600; }
+    .btn-sm { padding: 4px 12px; font-size: 12px; margin-right: 4px; }
+    .btn-danger { background: #dc3545; }
+    .btn-danger:hover { background: #b02a37; }
   </style>
 </head>
 <body>
@@ -28,18 +35,26 @@
 
   <div class="input-row">
     <input type="text" id="url" placeholder="https://www.ycombinator.com/companies?batch=W25" />
-    <button id="scrape-btn" onclick="startScrape()">Scrape</button>
+    <button id="scrape-btn" onclick="startScrape(false)">Scrape</button>
+    <button id="test-btn" onclick="startScrape(true)" style="background:#666">Test (20 companies)</button>
   </div>
 
   <div id="status"></div>
   <div class="progress-bar" id="progress-bar"><div class="fill" id="progress-fill"></div></div>
 
   <button class="copy-btn" id="copy-btn" onclick="copyCSV()">Copy CSV to Clipboard</button>
+  <button class="copy-btn" id="download-btn" onclick="downloadCSV()">Download CSV</button>
   <textarea id="csv-output" readonly></textarea>
   <p class="hint" id="hint" style="display:none">Tip: Select all text in the box above, copy, and paste directly into Google Sheets. It will auto-parse into columns.</p>
 
+  <h2>Previous Results</h2>
+  <table id="history-table">
+    <thead><tr><th>File</th><th>Date</th><th>Size</th><th>Actions</th></tr></thead>
+    <tbody id="history-body"></tbody>
+  </table>
+
   <script>
-    async function startScrape() {
+    async function startScrape(test) {
       const url = document.getElementById('url').value.trim();
       if (!url) return alert('Please enter a URL');
 
@@ -51,7 +66,8 @@
       const copyBtn = document.getElementById('copy-btn');
       const hint = document.getElementById('hint');
 
-      btn.disabled = true;
+      document.getElementById('scrape-btn').disabled = true;
+      document.getElementById('test-btn').disabled = true;
       status.textContent = 'Starting...';
       progressBar.style.display = 'block';
       progressFill.style.width = '0%';
@@ -63,7 +79,7 @@
         const response = await fetch('/api/scrape', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url }),
+          body: JSON.stringify({ url, test }),
         });
 
         const reader = response.body.getReader();
@@ -93,7 +109,9 @@
               csvOutput.value = data.csv;
               csvOutput.style.display = 'block';
               copyBtn.style.display = 'inline-block';
+              document.getElementById('download-btn').style.display = 'inline-block';
               hint.style.display = 'block';
+              loadHistory();
             } else if (data.type === 'error') {
               status.textContent = 'Error: ' + data.message;
             }
@@ -102,8 +120,19 @@
       } catch (err) {
         status.textContent = 'Error: ' + err.message;
       } finally {
-        btn.disabled = false;
+        document.getElementById('scrape-btn').disabled = false;
+        document.getElementById('test-btn').disabled = false;
       }
+    }
+
+    function downloadCSV() {
+      const csv = document.getElementById('csv-output').value;
+      const blob = new Blob([csv], { type: 'text/csv' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'yc-batch-companies.csv';
+      a.click();
+      URL.revokeObjectURL(a.href);
     }
 
     function copyCSV() {
@@ -115,6 +144,37 @@
         document.getElementById('copy-btn').textContent = 'Copy CSV to Clipboard';
       }, 2000);
     }
+
+    async function loadHistory() {
+      const resp = await fetch('/api/results');
+      const files = await resp.json();
+      const tbody = document.getElementById('history-body');
+      if (files.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="4" style="color:#999">No results yet</td></tr>';
+        return;
+      }
+      tbody.innerHTML = files.map(f => {
+        const date = new Date(f.created).toLocaleString();
+        const sizeKB = (f.size / 1024).toFixed(1) + ' KB';
+        return `<tr>
+          <td>${f.filename}</td>
+          <td>${date}</td>
+          <td>${sizeKB}</td>
+          <td>
+            <button class="btn-sm" onclick="window.location='/api/results/${f.filename}'">Download</button>
+            <button class="btn-sm btn-danger" onclick="deleteResult('${f.filename}')">Delete</button>
+          </td>
+        </tr>`;
+      }).join('');
+    }
+
+    async function deleteResult(filename) {
+      if (!confirm('Delete ' + filename + '?')) return;
+      await fetch('/api/results/' + filename, { method: 'DELETE' });
+      loadHistory();
+    }
+
+    loadHistory();
   </script>
 </body>
 </html>

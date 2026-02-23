@@ -1,3 +1,4 @@
+require('dotenv').config();
 const express = require('express');
 const puppeteer = require('puppeteer-core');
 const AnthropicModule = require('@anthropic-ai/sdk');
@@ -5,6 +6,9 @@ const Anthropic = AnthropicModule.default || AnthropicModule;
 const fs = require('fs');
 const path = require('path');
 const https = require('https');
+
+const RESULTS_DIR = path.join(__dirname, 'results');
+if (!fs.existsSync(RESULTS_DIR)) fs.mkdirSync(RESULTS_DIR);
 
 const app = express();
 app.use(express.json());
@@ -173,23 +177,42 @@ EVALUATION: [your 2-3 sentence evaluation]`;
   return response.content[0].text;
 }
 
+function parseEvaluation(evalText) {
+  const text = evalText || 'Error evaluating';
+  const recMatch = text.match(/RECOMMENDATION:\s*(INVEST|LEAN INVEST|MORE DILIGENCE|LEAN PASS|PASS)/i);
+  const evalMatch = text.match(/EVALUATION:\s*([\s\S]*)/i);
+  return {
+    recommendation: recMatch ? recMatch[1].toUpperCase() : 'UNKNOWN',
+    explanation: evalMatch ? evalMatch[1].trim() : text,
+  };
+}
+
 function toCSV(companies) {
   const escape = (field) => {
     const str = String(field || '').replace(/"/g, '""').replace(/\n/g, ' ');
     return `"${str}"`;
   };
+  // Preserve newlines within cell (Google Sheets respects \n inside quoted CSV fields)
+  const escapeMultiline = (field) => {
+    const str = String(field || '').replace(/"/g, '""');
+    return `"${str}"`;
+  };
 
-  const header = ['Company Name', 'Founders', 'LinkedIn Profiles', 'Company Summary', 'Investment Evaluation'];
+  const header = ['Company Name', 'YC URL', 'Founders', 'LinkedIn Profiles', 'Company Summary', 'Recommendation', 'Evaluation'];
   const rows = companies.map(c => {
     const founderNames = (c.founders || []).map(f => f.name).join('; ');
-    const linkedins = (c.founders || []).map(f => f.linkedin).filter(Boolean).join('; ') || 'N/A';
+    const linkedins = (c.founders || []).map(f => f.linkedin).filter(Boolean).join('\n') || 'N/A';
     const summary = c.one_liner || (c.long_description || '').slice(0, 200);
+    const { recommendation, explanation } = parseEvaluation(c.evaluation);
+    const ycUrl = `https://www.ycombinator.com/companies/${c.slug}`;
     return [
       escape(c.name),
+      escape(ycUrl),
       escape(founderNames),
-      escape(linkedins),
+      escapeMultiline(linkedins),
       escape(summary),
-      escape(c.evaluation || 'Error evaluating'),
+      escape(recommendation),
+      escape(explanation),
     ].join(',');
   });
 
@@ -197,7 +220,7 @@ function toCSV(companies) {
 }
 
 app.post('/api/scrape', async (req, res) => {
-  const { url } = req.body;
+  const { url, test } = req.body;
 
   if (!url || !url.includes('ycombinator.com')) {
     return res.status(400).json({ error: 'Please provide a valid YC directory URL' });
@@ -227,13 +250,18 @@ app.post('/api/scrape', async (req, res) => {
 
     // Step 3: Fetch companies from Algolia
     const result = await algoliaQuery(apiKey, batchName);
-    const companies = result.results[0].hits || [];
+    let companies = result.results[0].hits || [];
 
     if (companies.length === 0) {
       throw new Error(`No companies found for batch "${batchName}". Try a different batch code.`);
     }
 
-    send({ type: 'status', message: `Found ${companies.length} companies. Scraping founder info...` });
+    if (test) {
+      companies = companies.slice(0, 20);
+      send({ type: 'status', message: `Test mode: scraping 20 of ${result.results[0].nbHits} companies...` });
+    } else {
+      send({ type: 'status', message: `Found ${companies.length} companies. Scraping founder info...` });
+    }
 
     // Step 4: Scrape founder info from individual pages
     const browser = await puppeteer.launch({
@@ -241,8 +269,8 @@ app.post('/api/scrape', async (req, res) => {
       executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     });
 
-    // Scrape founders in parallel batches of 5
-    const founderBatchSize = 5;
+    // Scrape founders in parallel batches of 20
+    const founderBatchSize = 20;
     for (let i = 0; i < companies.length; i += founderBatchSize) {
       const batch = companies.slice(i, i + founderBatchSize);
       const founderResults = await Promise.all(
@@ -279,15 +307,47 @@ app.post('/api/scrape', async (req, res) => {
       });
     }
 
-    // Step 6: Generate CSV
+    // Step 6: Generate CSV and save to file
     const csv = toCSV(companies);
-    send({ type: 'complete', csv, count: companies.length });
+    const date = new Date().toISOString().slice(0, 10);
+    const safeBatch = batchName.replace(/\s+/g, '-');
+    const filename = test ? `test-scrape-${safeBatch}-${date}.csv` : `${safeBatch}-${date}.csv`;
+    fs.writeFileSync(path.join(RESULTS_DIR, filename), csv);
+    console.log(`Saved results to results/${filename}`);
+    send({ type: 'complete', csv, count: companies.length, filename });
 
   } catch (err) {
     send({ type: 'error', message: err.message });
   } finally {
     res.end();
   }
+});
+
+// List saved results
+app.get('/api/results', (req, res) => {
+  const files = fs.readdirSync(RESULTS_DIR)
+    .filter(f => f.endsWith('.csv'))
+    .map(f => {
+      const stat = fs.statSync(path.join(RESULTS_DIR, f));
+      return { filename: f, size: stat.size, created: stat.mtime.toISOString() };
+    })
+    .sort((a, b) => new Date(b.created) - new Date(a.created));
+  res.json(files);
+});
+
+// Download a result file
+app.get('/api/results/:filename', (req, res) => {
+  const filepath = path.join(RESULTS_DIR, req.params.filename);
+  if (!fs.existsSync(filepath)) return res.status(404).json({ error: 'Not found' });
+  res.download(filepath);
+});
+
+// Delete a result file
+app.delete('/api/results/:filename', (req, res) => {
+  const filepath = path.join(RESULTS_DIR, req.params.filename);
+  if (!fs.existsSync(filepath)) return res.status(404).json({ error: 'Not found' });
+  fs.unlinkSync(filepath);
+  res.json({ ok: true });
 });
 
 const PORT = process.env.PORT || 3000;
