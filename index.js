@@ -1,3 +1,16 @@
+if (!globalThis.fetch) {
+  const nodeFetch = require('node-fetch');
+  globalThis.fetch = nodeFetch;
+  globalThis.Headers = nodeFetch.Headers;
+  globalThis.Request = nodeFetch.Request;
+  globalThis.Response = nodeFetch.Response;
+}
+if (!globalThis.FormData) {
+  const { FormData, File, Blob } = require('formdata-node');
+  globalThis.FormData = FormData;
+  globalThis.File = File;
+  globalThis.Blob = Blob;
+}
 require('dotenv').config();
 const express = require('express');
 const puppeteer = require('puppeteer-core');
@@ -9,6 +22,29 @@ const https = require('https');
 
 const RESULTS_DIR = path.join(__dirname, 'results');
 if (!fs.existsSync(RESULTS_DIR)) fs.mkdirSync(RESULTS_DIR);
+
+const COMPANIES_DB_PATH = path.join(RESULTS_DIR, 'evaluated-companies.json');
+function loadCompaniesDB() {
+  if (fs.existsSync(COMPANIES_DB_PATH)) {
+    return JSON.parse(fs.readFileSync(COMPANIES_DB_PATH, 'utf-8'));
+  }
+  // Migrate from old spc-evaluated.json if it exists
+  const oldPath = path.join(RESULTS_DIR, 'spc-evaluated.json');
+  if (fs.existsSync(oldPath)) {
+    const old = JSON.parse(fs.readFileSync(oldPath, 'utf-8'));
+    const migrated = {};
+    for (const [slug, entry] of Object.entries(old)) {
+      const key = `spc:${slug}`;
+      migrated[key] = { ...entry, source: 'spc' };
+    }
+    fs.writeFileSync(COMPANIES_DB_PATH, JSON.stringify(migrated, null, 2));
+    return migrated;
+  }
+  return {};
+}
+function saveCompaniesDB(data) {
+  fs.writeFileSync(COMPANIES_DB_PATH, JSON.stringify(data, null, 2));
+}
 
 const app = express();
 app.use(express.json());
@@ -109,9 +145,9 @@ async function scrapeFounders(browser, slug) {
       timeout: 20000
     });
 
-    const founders = await page.evaluate(() => {
+    const result = await page.evaluate(() => {
       const cards = document.querySelectorAll('.ycdc-card-new');
-      const results = [];
+      const founders = [];
       for (const card of cards) {
         const text = card.innerText;
         if (text.includes('Founded:') || text.includes('Batch:')) continue;
@@ -124,15 +160,30 @@ async function scrapeFounders(browser, slug) {
         const linkedinLink = card.querySelector('a[href*="linkedin.com/in"]');
         const linkedin = linkedinLink ? linkedinLink.href : '';
 
-        if (name) results.push({ name, title, linkedin, bio });
+        if (name) founders.push({ name, title, linkedin, bio });
       }
-      return results;
+
+      // Extract company website URL from the page
+      const allLinks = [...document.querySelectorAll('a')];
+      const websiteLink = allLinks.find(a => {
+        const href = a.href || '';
+        return href.startsWith('http') &&
+          !href.includes('ycombinator.com') &&
+          !href.includes('linkedin.com') &&
+          !href.includes('twitter.com') &&
+          !href.includes('x.com') &&
+          !href.includes('github.com') &&
+          !href.includes('crunchbase.com');
+      });
+      const websiteUrl = websiteLink ? websiteLink.href : '';
+
+      return { founders, websiteUrl };
     });
 
-    return founders;
+    return result;
   } catch (err) {
     console.error(`Error scraping founders for ${slug}:`, err.message);
-    return [];
+    return { founders: [], websiteUrl: '' };
   } finally {
     await page.close();
   }
@@ -144,6 +195,10 @@ async function evaluateCompany(company) {
   const founderInfo = company.founders.length > 0
     ? company.founders.map(f => `${f.name} (${f.title}) - ${f.bio}`).join('\n')
     : 'No founder info available';
+
+  const websiteSection = company.websiteContent
+    ? `\nCOMPANY WEBSITE CONTENT:\n${company.websiteContent}`
+    : '';
 
   const prompt = `You are an investment analyst for Mythos Ventures. Based on the investment framework and company info below, provide a brief investment evaluation.
 
@@ -157,6 +212,7 @@ KEY FRAMEWORK POINTS:
 COMPANY: ${company.name}
 ONE-LINER: ${company.one_liner || ''}
 DESCRIPTION: ${company.long_description || ''}
+WEBSITE: ${company.websiteUrl || 'N/A'}${websiteSection}
 FOUNDERS:
 ${founderInfo}
 INDUSTRY: ${(company.industries || []).join(', ')}
@@ -276,13 +332,36 @@ app.post('/api/scrape', async (req, res) => {
       const founderResults = await Promise.all(
         batch.map(c => scrapeFounders(browser, c.slug))
       );
-      batch.forEach((c, j) => { c.founders = founderResults[j]; });
+      batch.forEach((c, j) => {
+        c.founders = founderResults[j].founders;
+        c.websiteUrl = founderResults[j].websiteUrl;
+      });
       send({
         type: 'progress',
         message: `Scraped founders: ${Math.min(i + founderBatchSize, companies.length)}/${companies.length}`,
         current: Math.min(i + founderBatchSize, companies.length),
         total: companies.length,
         phase: 'founders',
+      });
+    }
+
+    // Step 4b: Scrape company websites for richer evaluation context
+    send({ type: 'status', message: `Scraping ${companies.length} company websites...` });
+    const websiteBatchSize = 20;
+    for (let i = 0; i < companies.length; i += websiteBatchSize) {
+      const batch = companies.slice(i, i + websiteBatchSize);
+      const websiteContents = await Promise.all(
+        batch.map(c => scrapeCompanyWebsite(browser, c.websiteUrl || c.website))
+      );
+      batch.forEach((c, j) => {
+        c.websiteContent = websiteContents[j];
+      });
+      send({
+        type: 'progress',
+        message: `Scraped websites: ${Math.min(i + websiteBatchSize, companies.length)}/${companies.length}`,
+        current: Math.min(i + websiteBatchSize, companies.length),
+        total: companies.length,
+        phase: 'websites',
       });
     }
 
@@ -307,14 +386,470 @@ app.post('/api/scrape', async (req, res) => {
       });
     }
 
+    // Step 5b: Save evaluations to unified store (non-test only)
+    if (!test) {
+      const db = loadCompaniesDB();
+      for (const c of companies) {
+        const { recommendation, explanation } = parseEvaluation(c.evaluation);
+        db[`yc:${c.slug}`] = {
+          source: 'yc',
+          name: c.name,
+          slug: c.slug,
+          url: `https://www.ycombinator.com/companies/${c.slug}`,
+          description: c.one_liner || (c.long_description || '').slice(0, 300),
+          founders: (c.founders || []).map(f => ({ name: f.name, title: f.title, linkedin: f.linkedin })),
+          websiteUrl: c.websiteUrl || c.website || '',
+          recommendation,
+          evaluation: explanation,
+          batch: batchName,
+          evaluatedAt: new Date().toISOString(),
+        };
+      }
+      saveCompaniesDB(db);
+    }
+
     // Step 6: Generate CSV and save to file
     const csv = toCSV(companies);
     const date = new Date().toISOString().slice(0, 10);
     const safeBatch = batchName.replace(/\s+/g, '-');
-    const filename = test ? `test-scrape-${safeBatch}-${date}.csv` : `${safeBatch}-${date}.csv`;
+    const filename = test ? `test-scrape-yc-${safeBatch}-${date}.csv` : `yc-${safeBatch}-${date}.csv`;
     fs.writeFileSync(path.join(RESULTS_DIR, filename), csv);
     console.log(`Saved results to results/${filename}`);
     send({ type: 'complete', csv, count: companies.length, filename });
+
+  } catch (err) {
+    send({ type: 'error', message: err.message });
+  } finally {
+    res.end();
+  }
+});
+
+// --- SPC Scraping ---
+
+async function scrapeSPCCompanies(browser, year, send) {
+  const companies = [];
+  const seenSlugs = new Set();
+  const page = await browser.newPage();
+  const yearStr = String(year);
+
+  // The year filter only shows 10 results with no working pagination,
+  // so we paginate through ALL companies and filter by year on each card.
+  await page.goto('https://www.southparkcommons.com/companies', {
+    waitUntil: 'networkidle2',
+    timeout: 30000,
+  });
+  await page.waitForSelector('a[href^="/companies/"]', { timeout: 10000 }).catch(() => {});
+
+  let pageNum = 1;
+  while (true) {
+    const pageCompanies = await page.evaluate((targetYear) => {
+      const cards = document.querySelectorAll('a[href^="/companies/"]');
+      const results = [];
+      const seen = new Set();
+      for (const card of cards) {
+        const href = card.getAttribute('href');
+        if (!href || href === '/companies' || href.includes('?')) continue;
+        const slug = href.replace('/companies/', '');
+        if (!slug || slug.includes('/') || seen.has(slug)) continue;
+        seen.add(slug);
+
+        // Card metadata is on the grandparent wrapper element
+        const wrapper = card.parentElement && card.parentElement.parentElement;
+        const wrapperText = wrapper ? wrapper.innerText.trim() : '';
+        if (!wrapperText) continue;
+        const lines = wrapperText.split('\n').map(l => l.trim()).filter(Boolean);
+
+        // Filter by year — year appears as a standalone line like "2025"
+        const yearLine = lines.find(l => /^20\d{2}$/.test(l));
+        if (yearLine !== targetYear) continue;
+
+        const name = lines[0] || slug;
+        const description = lines.find(l => l.length > 30) || lines[1] || '';
+        results.push({ slug, name, description });
+      }
+      return results;
+    }, yearStr);
+
+    for (const c of pageCompanies) {
+      if (!seenSlugs.has(c.slug)) {
+        seenSlugs.add(c.slug);
+        companies.push(c);
+      }
+    }
+
+    send({ type: 'status', message: `Scanning page ${pageNum}... found ${companies.length} companies for ${yearStr}` });
+
+    // Find next pagination link
+    pageNum++;
+    const nextPageUrl = await page.evaluate((pNum) => {
+      const links = document.querySelectorAll('a');
+      for (const link of links) {
+        const href = link.getAttribute('href') || '';
+        const match = href.match(/([a-f0-9]{6,})_page=(\d+)/);
+        if (match && parseInt(match[2]) === pNum) return link.href;
+      }
+      return null;
+    }, pageNum);
+
+    if (!nextPageUrl) break;
+
+    await page.goto(nextPageUrl, { waitUntil: 'networkidle2', timeout: 30000 });
+    await page.waitForSelector('a[href^="/companies/"]', { timeout: 10000 }).catch(() => {});
+  }
+
+  await page.close();
+  send({ type: 'status', message: `Found ${companies.length} companies for ${yearStr}` });
+  return companies;
+}
+
+async function scrapeSPCCompanyPage(browser, slug) {
+  const page = await browser.newPage();
+  try {
+    await page.goto(`https://www.southparkcommons.com/companies/${slug}`, {
+      waitUntil: 'networkidle2',
+      timeout: 20000,
+    });
+
+    const data = await page.evaluate(() => {
+      const getText = (sel) => {
+        const el = document.querySelector(sel);
+        return el ? el.innerText.trim() : '';
+      };
+
+      // Get all text content to parse
+      const body = document.body.innerText;
+
+      // Find founder info - look for sections with bios and LinkedIn links
+      const allLinks = [...document.querySelectorAll('a')];
+      const linkedinLinks = allLinks
+        .filter(a => (a.href || '').includes('linkedin.com'))
+        .map(a => a.href);
+
+      // Get the main description - usually a prominent paragraph
+      const paragraphs = [...document.querySelectorAll('p')];
+      const description = paragraphs
+        .map(p => p.innerText.trim())
+        .filter(t => t.length > 40)
+        .join(' ');
+
+      // Get metadata from filter-style links
+      const filterLinks = [...document.querySelectorAll('a')];
+      const sector = filterLinks
+        .find(a => {
+          const href = a.getAttribute('href') || '';
+          return href.includes('sector=') || href.includes('industry=');
+        });
+      const sectorText = sector ? sector.innerText.trim() : '';
+
+      // Founder names/bios - look for heading elements near LinkedIn links
+      const founders = [];
+      // Look for sections that contain founder info
+      const headings = [...document.querySelectorAll('h2, h3, h4, h5')];
+      for (const h of headings) {
+        const name = h.innerText.trim();
+        // Skip generic headings
+        if (!name || name.length > 50 || name.toUpperCase() === name && name.length > 15) continue;
+        if (['OTHER INVESTORS', 'JOBS', 'RETURN TO COMPANIES', 'COMPANIES'].includes(name.toUpperCase())) continue;
+
+        // Check if there's a bio near this heading
+        let bio = '';
+        let sibling = h.nextElementSibling;
+        while (sibling && !['H2','H3','H4','H5'].includes(sibling.tagName)) {
+          const text = sibling.innerText?.trim();
+          if (text && text.length > 20) {
+            bio = text;
+            break;
+          }
+          sibling = sibling.nextElementSibling;
+        }
+
+        // Check if there's a title in parentheses or as subtitle
+        const titleMatch = name.match(/^(.+?)\s*[\(\-–]\s*(.+?)[\)\s]*$/);
+        if (titleMatch) {
+          founders.push({ name: titleMatch[1].trim(), title: titleMatch[2].trim(), bio, linkedin: '' });
+        } else {
+          founders.push({ name, title: '', bio, linkedin: '' });
+        }
+      }
+
+      // Match LinkedIn links to founders
+      for (let i = 0; i < Math.min(founders.length, linkedinLinks.length); i++) {
+        founders[i].linkedin = linkedinLinks[i];
+      }
+
+      // Find the company website link (external link, not SPC/LinkedIn/Twitter)
+      const websiteLink = allLinks.find(a => {
+        const href = a.href || '';
+        return href.startsWith('http') &&
+          !href.includes('southparkcommons.com') &&
+          !href.includes('linkedin.com') &&
+          !href.includes('twitter.com') &&
+          !href.includes('x.com');
+      });
+      const websiteUrl = websiteLink ? websiteLink.href : '';
+
+      return { description, sector: sectorText, founders, linkedinLinks, websiteUrl };
+    });
+
+    return data;
+  } catch (err) {
+    console.error(`Error scraping SPC company ${slug}:`, err.message);
+    return { description: '', sector: '', founders: [], linkedinLinks: [], websiteUrl: '' };
+  } finally {
+    await page.close();
+  }
+}
+
+async function scrapeCompanyWebsite(browser, url) {
+  if (!url) return '';
+  const page = await browser.newPage();
+  try {
+    await page.goto(url, { waitUntil: 'networkidle2', timeout: 15000 });
+    const content = await page.evaluate(() => {
+      // Grab visible text from key areas: headings, paragraphs, meta description
+      const meta = document.querySelector('meta[name="description"]');
+      const metaDesc = meta ? meta.getAttribute('content') || '' : '';
+      const headings = [...document.querySelectorAll('h1, h2, h3')]
+        .map(h => h.innerText.trim())
+        .filter(Boolean)
+        .slice(0, 10)
+        .join('. ');
+      const paragraphs = [...document.querySelectorAll('p')]
+        .map(p => p.innerText.trim())
+        .filter(t => t.length > 20)
+        .slice(0, 10)
+        .join(' ');
+      const title = document.title || '';
+      return [title, metaDesc, headings, paragraphs].filter(Boolean).join('\n').slice(0, 2000);
+    });
+    return content;
+  } catch (err) {
+    console.error(`Error scraping website ${url}:`, err.message);
+    return '';
+  } finally {
+    await page.close();
+  }
+}
+
+function evaluateSPCCompany(company) {
+  const client = new Anthropic();
+
+  const founderInfo = company.founders && company.founders.length > 0
+    ? company.founders.map(f => `${f.name}${f.title ? ` (${f.title})` : ''} - ${f.bio || 'No bio'}`).join('\n')
+    : 'No founder info available';
+
+  const websiteSection = company.websiteContent
+    ? `\nCOMPANY WEBSITE CONTENT:\n${company.websiteContent}`
+    : '';
+
+  const prompt = `You are an investment analyst for Mythos Ventures. Based on the investment framework and company info below, provide a brief investment evaluation.
+
+KEY FRAMEWORK POINTS:
+- Pre-seed/seed, $200K-$1M, <$20M post-money
+- Priority: 1) Founder quality 2) Market opportunity 3) Post-AGI defensibility 4) Traction
+- Seeks: deep tech, hardware, proprietary data moats, workflow lock-in, regulatory moats, network effects
+- Avoids: pure software without moats, companies that can't survive advancing AI
+- "Intelligence commoditizes, atoms don't"
+
+COMPANY: ${company.name}
+DESCRIPTION: ${company.description || ''}
+WEBSITE: ${company.websiteUrl || 'N/A'}${websiteSection}
+FOUNDERS:
+${founderInfo}
+SECTOR: ${company.sector || 'Unknown'}
+SOURCE: South Park Commons
+
+Respond in exactly this format (keep evaluation to 2-3 sentences):
+RECOMMENDATION: [INVEST / LEAN INVEST / MORE DILIGENCE / LEAN PASS / PASS]
+EVALUATION: [your 2-3 sentence evaluation]`;
+
+  return client.messages.create({
+    model: 'claude-sonnet-4-5-20250929',
+    max_tokens: 300,
+    messages: [{ role: 'user', content: prompt }],
+  }).then(r => r.content[0].text);
+}
+
+function toSPCCsv(companies) {
+  const escape = (field) => {
+    const str = String(field || '').replace(/"/g, '""').replace(/\n/g, ' ');
+    return `"${str}"`;
+  };
+  const escapeMultiline = (field) => {
+    const str = String(field || '').replace(/"/g, '""');
+    return `"${str}"`;
+  };
+
+  const header = ['Company Name', 'SPC URL', 'Founders', 'LinkedIn Profiles', 'Company Summary', 'Recommendation', 'Evaluation'];
+  const rows = companies.map(c => {
+    const founderNames = (c.founders || []).map(f => f.name).join('; ');
+    const linkedins = (c.founders || []).map(f => f.linkedin).filter(Boolean).join('\n') || 'N/A';
+    const summary = c.description || '';
+    const { recommendation, explanation } = parseEvaluation(c.evaluation);
+    const spcUrl = `https://www.southparkcommons.com/companies/${c.slug}`;
+    return [
+      escape(c.name),
+      escape(spcUrl),
+      escape(founderNames),
+      escapeMultiline(linkedins),
+      escape(summary),
+      escape(recommendation),
+      escape(explanation),
+    ].join(',');
+  });
+
+  return [header.map(h => `"${h}"`).join(','), ...rows].join('\n');
+}
+
+app.post('/api/scrape-spc', async (req, res) => {
+  const { year, test } = req.body;
+
+  if (!year || !/^\d{4}$/.test(String(year))) {
+    return res.status(400).json({ error: 'Please provide a valid year (e.g. 2024)' });
+  }
+
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache',
+    Connection: 'keep-alive',
+  });
+
+  const send = (data) => {
+    res.write(`data: ${JSON.stringify(data)}\n\n`);
+  };
+
+  try {
+    // Step 1: Launch browser and scrape company list
+    send({ type: 'status', message: `Scraping SPC companies for ${year}...` });
+    const browser = await puppeteer.launch({
+      headless: true,
+      executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    });
+
+    let companies = await scrapeSPCCompanies(browser, year, send);
+
+    if (companies.length === 0) {
+      await browser.close();
+      throw new Error(`No SPC companies found for year ${year}.`);
+    }
+
+    const totalFound = companies.length;
+    if (test) {
+      companies = companies.slice(0, 5);
+      send({ type: 'status', message: `Test mode: processing 5 of ${totalFound} companies...` });
+    } else {
+      send({ type: 'status', message: `Found ${companies.length} companies. Scraping details...` });
+    }
+
+    // Step 2: Load evaluation cache
+    const db = loadCompaniesDB();
+    const newCompanies = [];
+    const cachedCompanies = [];
+
+    for (const c of companies) {
+      const dbEntry = db[`spc:${c.slug}`];
+      if (dbEntry) {
+        cachedCompanies.push({ ...c, ...dbEntry });
+      } else {
+        newCompanies.push(c);
+      }
+    }
+
+    if (cachedCompanies.length > 0) {
+      send({ type: 'status', message: `${cachedCompanies.length} already evaluated, ${newCompanies.length} new companies to process...` });
+    }
+
+    // Step 3: Scrape individual pages for new companies
+    const scrapeBatchSize = 20;
+    for (let i = 0; i < newCompanies.length; i += scrapeBatchSize) {
+      const batch = newCompanies.slice(i, i + scrapeBatchSize);
+      const details = await Promise.all(
+        batch.map(c => scrapeSPCCompanyPage(browser, c.slug))
+      );
+      batch.forEach((c, j) => {
+        c.founders = details[j].founders;
+        c.description = details[j].description || c.description;
+        c.sector = details[j].sector;
+        c.linkedinLinks = details[j].linkedinLinks;
+        c.websiteUrl = details[j].websiteUrl;
+      });
+      send({
+        type: 'progress',
+        message: `Scraped SPC pages: ${Math.min(i + scrapeBatchSize, newCompanies.length)}/${newCompanies.length}`,
+        current: Math.min(i + scrapeBatchSize, newCompanies.length),
+        total: newCompanies.length,
+        phase: 'founders',
+      });
+    }
+
+    // Step 3b: Scrape company websites for richer context
+    send({ type: 'status', message: `Scraping ${newCompanies.length} company websites...` });
+    const websiteBatchSize = 20;
+    for (let i = 0; i < newCompanies.length; i += websiteBatchSize) {
+      const batch = newCompanies.slice(i, i + websiteBatchSize);
+      const websiteContents = await Promise.all(
+        batch.map(c => scrapeCompanyWebsite(browser, c.websiteUrl))
+      );
+      batch.forEach((c, j) => {
+        c.websiteContent = websiteContents[j];
+      });
+      send({
+        type: 'progress',
+        message: `Scraped websites: ${Math.min(i + websiteBatchSize, newCompanies.length)}/${newCompanies.length}`,
+        current: Math.min(i + websiteBatchSize, newCompanies.length),
+        total: newCompanies.length,
+        phase: 'websites',
+      });
+    }
+
+    await browser.close();
+
+    // Step 4: Evaluate new companies with Claude
+    if (newCompanies.length > 0) {
+      send({ type: 'status', message: `Evaluating ${newCompanies.length} new companies...` });
+      const evalBatchSize = 20;
+      for (let i = 0; i < newCompanies.length; i += evalBatchSize) {
+        const batch = newCompanies.slice(i, i + evalBatchSize);
+        const evals = await Promise.all(
+          batch.map(c => evaluateSPCCompany(c).catch(e => `Error: ${e.message}`))
+        );
+        batch.forEach((c, j) => {
+          c.evaluation = evals[j];
+          const { recommendation, explanation } = parseEvaluation(c.evaluation);
+          // Cache the evaluation
+          db[`spc:${c.slug}`] = {
+            source: 'spc',
+            name: c.name,
+            slug: c.slug,
+            url: `https://www.southparkcommons.com/companies/${c.slug}`,
+            description: c.description,
+            founders: (c.founders || []).map(f => ({ name: f.name, title: f.title || '', linkedin: f.linkedin || '' })),
+            websiteUrl: c.websiteUrl || '',
+            recommendation,
+            evaluation: explanation,
+            spcYear: String(year),
+            evaluatedAt: new Date().toISOString(),
+          };
+        });
+        if (!test) saveCompaniesDB(db);
+        send({
+          type: 'progress',
+          message: `Evaluated: ${Math.min(i + evalBatchSize, newCompanies.length)}/${newCompanies.length}`,
+          current: Math.min(i + evalBatchSize, newCompanies.length),
+          total: newCompanies.length,
+          phase: 'evaluation',
+        });
+      }
+    }
+
+    // Step 5: Combine cached + new, generate CSV
+    const allCompanies = [...cachedCompanies, ...newCompanies];
+    const csv = toSPCCsv(allCompanies);
+    const date = new Date().toISOString().slice(0, 10);
+    const filename = test ? `test-scrape-spc-${year}-${date}.csv` : `spc-${year}-${date}.csv`;
+    fs.writeFileSync(path.join(RESULTS_DIR, filename), csv);
+    console.log(`Saved SPC results to results/${filename}`);
+    send({ type: 'complete', csv, count: allCompanies.length, filename });
 
   } catch (err) {
     send({ type: 'error', message: err.message });
@@ -347,6 +882,56 @@ app.delete('/api/results/:filename', (req, res) => {
   const filepath = path.join(RESULTS_DIR, req.params.filename);
   if (!fs.existsSync(filepath)) return res.status(404).json({ error: 'Not found' });
   fs.unlinkSync(filepath);
+  res.json({ ok: true });
+});
+
+// List all evaluated companies (with optional filters)
+app.get('/api/companies', (req, res) => {
+  const db = loadCompaniesDB();
+  let companies = Object.entries(db).map(([key, entry]) => ({ id: key, ...entry }));
+
+  const { source, recommendation } = req.query;
+  if (source) {
+    companies = companies.filter(c => c.source === source);
+  }
+  if (recommendation) {
+    companies = companies.filter(c => c.recommendation === recommendation);
+  }
+
+  companies.sort((a, b) => new Date(b.evaluatedAt) - new Date(a.evaluatedAt));
+  res.json(companies);
+});
+
+// Delete a single evaluated company
+app.delete('/api/companies/:id', (req, res) => {
+  const db = loadCompaniesDB();
+  const id = req.params.id;
+  if (!db[id]) return res.status(404).json({ error: 'Not found' });
+  delete db[id];
+  saveCompaniesDB(db);
+  res.json({ ok: true });
+});
+
+// Clear evaluated companies — all, by source, or by source+group
+app.delete('/api/companies', (req, res) => {
+  const { source, batch, spcYear } = req.query;
+  if (!source && !batch && !spcYear) {
+    saveCompaniesDB({});
+    return res.json({ ok: true });
+  }
+  const db = loadCompaniesDB();
+  const filtered = {};
+  for (const [key, entry] of Object.entries(db)) {
+    let keep = true;
+    if (source && entry.source !== source) { /* different source, keep */ }
+    else if (source && entry.source === source) {
+      keep = false;
+      if (batch && entry.batch !== batch) keep = true;
+      if (spcYear && entry.spcYear !== spcYear) keep = true;
+    }
+    if (keep) filtered[key] = entry;
+  }
+  saveCompaniesDB(filtered);
   res.json({ ok: true });
 });
 

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>YC Batch Scraper</title>
+  <title>Startup Scraper</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; max-width: 1200px; margin: 0 auto; padding: 20px; background: #f5f5f5; }
@@ -14,6 +14,7 @@
     button { padding: 10px 20px; background: #f26522; color: white; border: none; border-radius: 6px; font-size: 14px; cursor: pointer; }
     button:hover { background: #d4551a; }
     button:disabled { background: #ccc; cursor: not-allowed; }
+    select { padding: 8px 12px; border: 1px solid #ccc; border-radius: 6px; font-size: 14px; background: white; }
     #status { margin-bottom: 10px; color: #555; }
     .progress-bar { width: 100%; height: 6px; background: #ddd; border-radius: 3px; margin-bottom: 20px; display: none; }
     .progress-bar .fill { height: 100%; background: #f26522; border-radius: 3px; transition: width 0.3s; }
@@ -22,21 +23,45 @@
     .hint { font-size: 12px; color: #888; margin-top: 4px; }
     h2 { margin-top: 30px; margin-bottom: 10px; }
     table { width: 100%; border-collapse: collapse; background: white; border-radius: 6px; overflow: hidden; }
-    th, td { padding: 8px 12px; text-align: left; border-bottom: 1px solid #eee; font-size: 14px; }
-    th { background: #f9f9f9; font-weight: 600; }
+    th, td { padding: 8px 12px; text-align: left; border-bottom: 1px solid #eee; font-size: 13px; }
+    th { background: #f9f9f9; font-weight: 600; cursor: pointer; user-select: none; }
     .btn-sm { padding: 4px 12px; font-size: 12px; margin-right: 4px; }
     .btn-danger { background: #dc3545; }
     .btn-danger:hover { background: #b02a37; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; color: white; }
+    .badge-yc { background: #f26522; }
+    .badge-spc { background: #2d6a4f; }
+    .rec-invest { color: #15803d; font-weight: 600; }
+    .rec-lean-invest { color: #65a30d; }
+    .rec-more-diligence { color: #ca8a04; }
+    .rec-lean-pass { color: #ea580c; }
+    .rec-pass { color: #dc2626; }
+    .rec-unknown { color: #6b7280; }
+    .filter-row { display: flex; gap: 10px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
+    .filter-row label { font-size: 13px; color: #555; }
+    .company-count { font-size: 13px; color: #888; margin-left: auto; }
+    .eval-text { max-width: 350px; font-size: 12px; line-height: 1.4; }
+    a { color: #2563eb; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .clear-section { margin-top: 8px; }
   </style>
 </head>
 <body>
-  <h1>YC Batch Scraper</h1>
-  <p class="subtitle">Scrape YC batch companies and evaluate them against the Mythos investment framework</p>
+  <h1>Startup Scraper</h1>
+  <p class="subtitle">Scrape startup companies and evaluate them against the Mythos investment framework</p>
 
+  <h2 style="margin-top:10px;margin-bottom:8px">YC Batch</h2>
   <div class="input-row">
     <input type="text" id="url" placeholder="https://www.ycombinator.com/companies?batch=W25" />
     <button id="scrape-btn" onclick="startScrape(false)">Scrape</button>
-    <button id="test-btn" onclick="startScrape(true)" style="background:#666">Test (20 companies)</button>
+    <button id="test-btn" onclick="startScrape(true)" style="background:#666">Test (20)</button>
+  </div>
+
+  <h2 style="margin-bottom:8px">South Park Commons</h2>
+  <div class="input-row">
+    <input type="text" id="spc-year" placeholder="2024" style="max-width:120px" />
+    <button id="spc-scrape-btn" onclick="startSPCScrape(false)" style="background:#2d6a4f">Scrape</button>
+    <button id="spc-test-btn" onclick="startSPCScrape(true)" style="background:#666">Test (5)</button>
   </div>
 
   <div id="status"></div>
@@ -47,18 +72,57 @@
   <textarea id="csv-output" readonly></textarea>
   <p class="hint" id="hint" style="display:none">Tip: Select all text in the box above, copy, and paste directly into Google Sheets. It will auto-parse into columns.</p>
 
-  <h2>Previous Results</h2>
+  <h2>Evaluated Companies</h2>
+  <div class="filter-row">
+    <label>Source:</label>
+    <select id="filter-source" onchange="loadCompanies()">
+      <option value="">All</option>
+      <option value="yc">YC</option>
+      <option value="spc">SPC</option>
+    </select>
+    <label>Recommendation:</label>
+    <select id="filter-rec" onchange="loadCompanies()">
+      <option value="">All</option>
+      <option value="INVEST">INVEST</option>
+      <option value="LEAN INVEST">LEAN INVEST</option>
+      <option value="MORE DILIGENCE">MORE DILIGENCE</option>
+      <option value="LEAN PASS">LEAN PASS</option>
+      <option value="PASS">PASS</option>
+    </select>
+    <span class="company-count" id="company-count"></span>
+  </div>
+  <div class="clear-section">
+    <button class="btn-sm btn-danger" onclick="clearCompanies()">Clear All</button>
+    <button class="btn-sm btn-danger" onclick="clearCompanies('yc')" style="margin-left:4px">Clear YC</button>
+    <button class="btn-sm btn-danger" onclick="clearCompanies('spc')" style="margin-left:4px">Clear SPC</button>
+  </div>
+  <div style="overflow-x:auto; margin-top:12px">
+    <table id="companies-table">
+      <thead>
+        <tr>
+          <th>Source</th>
+          <th>Company</th>
+          <th>Batch/Year</th>
+          <th>Founders</th>
+          <th>Recommendation</th>
+          <th>Evaluation</th>
+          <th>Date</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody id="companies-body"></tbody>
+    </table>
+  </div>
+
+  <h2>CSV Downloads</h2>
   <table id="history-table">
     <thead><tr><th>File</th><th>Date</th><th>Size</th><th>Actions</th></tr></thead>
     <tbody id="history-body"></tbody>
   </table>
 
   <script>
-    async function startScrape(test) {
-      const url = document.getElementById('url').value.trim();
-      if (!url) return alert('Please enter a URL');
-
-      const btn = document.getElementById('scrape-btn');
+    // --- SSE stream helper ---
+    async function streamSSE(url, body, onEvent, onDone) {
       const status = document.getElementById('status');
       const progressBar = document.getElementById('progress-bar');
       const progressFill = document.getElementById('progress-fill');
@@ -66,8 +130,7 @@
       const copyBtn = document.getElementById('copy-btn');
       const hint = document.getElementById('hint');
 
-      document.getElementById('scrape-btn').disabled = true;
-      document.getElementById('test-btn').disabled = true;
+      document.querySelectorAll('button').forEach(b => b.disabled = true);
       status.textContent = 'Starting...';
       progressBar.style.display = 'block';
       progressFill.style.width = '0%';
@@ -76,10 +139,10 @@
       hint.style.display = 'none';
 
       try {
-        const response = await fetch('/api/scrape', {
+        const response = await fetch(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url, test }),
+          body: JSON.stringify(body),
         });
 
         const reader = response.body.getReader();
@@ -89,7 +152,6 @@
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
-
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split('\n');
           buffer = lines.pop() || '';
@@ -112,6 +174,7 @@
               document.getElementById('download-btn').style.display = 'inline-block';
               hint.style.display = 'block';
               loadHistory();
+              loadCompanies();
             } else if (data.type === 'error') {
               status.textContent = 'Error: ' + data.message;
             }
@@ -120,9 +183,20 @@
       } catch (err) {
         status.textContent = 'Error: ' + err.message;
       } finally {
-        document.getElementById('scrape-btn').disabled = false;
-        document.getElementById('test-btn').disabled = false;
+        document.querySelectorAll('button').forEach(b => b.disabled = false);
       }
+    }
+
+    function startScrape(test) {
+      const url = document.getElementById('url').value.trim();
+      if (!url) return alert('Please enter a URL');
+      streamSSE('/api/scrape', { url, test });
+    }
+
+    function startSPCScrape(test) {
+      const year = document.getElementById('spc-year').value.trim();
+      if (!year || !/^\d{4}$/.test(year)) return alert('Please enter a valid year (e.g. 2024)');
+      streamSSE('/api/scrape-spc', { year: parseInt(year), test });
     }
 
     function downloadCSV() {
@@ -130,7 +204,7 @@
       const blob = new Blob([csv], { type: 'text/csv' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
-      a.download = 'yc-batch-companies.csv';
+      a.download = 'companies.csv';
       a.click();
       URL.revokeObjectURL(a.href);
     }
@@ -145,6 +219,87 @@
       }, 2000);
     }
 
+    // --- Companies table ---
+    function recClass(rec) {
+      const map = {
+        'INVEST': 'rec-invest',
+        'LEAN INVEST': 'rec-lean-invest',
+        'MORE DILIGENCE': 'rec-more-diligence',
+        'LEAN PASS': 'rec-lean-pass',
+        'PASS': 'rec-pass',
+      };
+      return map[rec] || 'rec-unknown';
+    }
+
+    function escapeHtml(str) {
+      const div = document.createElement('div');
+      div.textContent = str || '';
+      return div.innerHTML;
+    }
+
+    async function loadCompanies() {
+      const source = document.getElementById('filter-source').value;
+      const rec = document.getElementById('filter-rec').value;
+      let url = '/api/companies?';
+      if (source) url += `source=${source}&`;
+      if (rec) url += `recommendation=${encodeURIComponent(rec)}&`;
+
+      const resp = await fetch(url);
+      const companies = await resp.json();
+      const tbody = document.getElementById('companies-body');
+      const countEl = document.getElementById('company-count');
+      countEl.textContent = `${companies.length} companies`;
+
+      if (companies.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="8" style="color:#999;text-align:center;padding:20px">No evaluated companies yet. Run a scrape above to get started.</td></tr>';
+        return;
+      }
+
+      tbody.innerHTML = companies.map(c => {
+        const sourceBadge = c.source === 'yc'
+          ? '<span class="badge badge-yc">YC</span>'
+          : '<span class="badge badge-spc">SPC</span>';
+        const batchYear = c.batch || c.spcYear || '';
+        const founders = (c.founders || []).map(f => {
+          if (f.linkedin) return `<a href="${escapeHtml(f.linkedin)}" target="_blank">${escapeHtml(f.name)}</a>`;
+          return escapeHtml(f.name);
+        }).join(', ') || '-';
+        const date = c.evaluatedAt ? new Date(c.evaluatedAt).toLocaleDateString() : '';
+        const companyLink = c.url
+          ? `<a href="${escapeHtml(c.url)}" target="_blank">${escapeHtml(c.name)}</a>`
+          : escapeHtml(c.name);
+        const websiteLink = c.websiteUrl
+          ? ` <a href="${escapeHtml(c.websiteUrl)}" target="_blank" style="font-size:11px;color:#888">[site]</a>`
+          : '';
+
+        return `<tr>
+          <td>${sourceBadge}</td>
+          <td>${companyLink}${websiteLink}</td>
+          <td>${escapeHtml(batchYear)}</td>
+          <td>${founders}</td>
+          <td><span class="${recClass(c.recommendation)}">${escapeHtml(c.recommendation)}</span></td>
+          <td class="eval-text">${escapeHtml(c.evaluation)}</td>
+          <td style="white-space:nowrap">${date}</td>
+          <td><button class="btn-sm btn-danger" onclick="deleteCompany('${escapeHtml(c.id)}')">x</button></td>
+        </tr>`;
+      }).join('');
+    }
+
+    async function deleteCompany(id) {
+      if (!confirm('Remove this company from evaluations?')) return;
+      await fetch('/api/companies/' + encodeURIComponent(id), { method: 'DELETE' });
+      loadCompanies();
+    }
+
+    async function clearCompanies(source) {
+      const msg = source ? `Clear all ${source.toUpperCase()} evaluations?` : 'Clear ALL evaluations?';
+      if (!confirm(msg)) return;
+      const url = source ? `/api/companies?source=${source}` : '/api/companies';
+      await fetch(url, { method: 'DELETE' });
+      loadCompanies();
+    }
+
+    // --- History table ---
     async function loadHistory() {
       const resp = await fetch('/api/results');
       const files = await resp.json();
@@ -174,7 +329,9 @@
       loadHistory();
     }
 
+    // --- Init ---
     loadHistory();
+    loadCompanies();
   </script>
 </body>
 </html>
