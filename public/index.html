@@ -125,7 +125,7 @@
           <th>Source</th>
           <th>Company</th>
           <th>Batch/Year</th>
-          <th>Founders</th>
+          <th>Description</th>
           <th>Recommendation</th>
           <th>Evaluation</th>
           <th>Date</th>
@@ -296,10 +296,7 @@
           ? '<span class="badge badge-yc">YC</span>'
           : '<span class="badge badge-spc">SPC</span>';
         const batchYear = c.batch || c.spcYear || '';
-        const founders = (c.founders || []).map(f => {
-          if (f.linkedin) return `<a href="${escapeHtml(f.linkedin)}" target="_blank">${escapeHtml(f.name)}</a>`;
-          return escapeHtml(f.name);
-        }).join(', ') || '-';
+        const description = c.description || '';
         const date = c.evaluatedAt ? new Date(c.evaluatedAt).toLocaleDateString() : '';
         const companyLink = c.url
           ? `<a href="${escapeHtml(c.url)}" target="_blank">${escapeHtml(c.name)}</a>`
@@ -312,7 +309,7 @@
           <td>${sourceBadge}</td>
           <td>${companyLink}${websiteLink}</td>
           <td>${escapeHtml(batchYear)}</td>
-          <td>${founders}</td>
+          <td class="eval-text">${escapeHtml(description)}</td>
           <td><span class="${recClass(c.recommendation)}">${escapeHtml(c.recommendation)}</span></td>
           <td class="eval-text">${escapeHtml(c.evaluation)}</td>
           <td style="white-space:nowrap">${date}</td>

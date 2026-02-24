@@ -113,8 +113,9 @@ const INVESTMENT_FRAMEWORK = fs.readFileSync(
   'utf-8'
 );
 
-// Algolia config (public, from YC's frontend)
+// Algolia config (public client-side keys from YC's frontend)
 const ALGOLIA_APP_ID = '45BWZJ1SGC';
+const ALGOLIA_API_KEY = 'ZjA3NWMwMmNhMzEwZmMxOThkZDlkMjFmNDAwNTNjNjdkZjdhNWJkOWRjMThiODQwMjUyZTVkYjA4YjFlMmU2YnJlc3RyaWN0SW5kaWNlcz0lNUIlMjJZQ0NvbXBhbnlfcHJvZHVjdGlvbiUyMiUyQyUyMllDQ29tcGFueV9CeV9MYXVuY2hfRGF0ZV9wcm9kdWN0aW9uJTIyJTVEJnRhZ0ZpbHRlcnM9JTVCJTIyeWNkY19wdWJsaWMlMjIlNUQmYW5hbHl0aWNzVGFncz0lNUIlMjJ5Y2RjJTIyJTVE';
 
 // Batch code to full name mapping
 function parseBatchFromUrl(url) {
@@ -173,28 +174,6 @@ function algoliaQuery(apiKey, batchName, page = 0, hitsPerPage = 1000) {
   });
 }
 
-async function getAlgoliaApiKey() {
-  // Extract the Algolia API key from the YC page (it's embedded in the JS)
-  const browser = await puppeteer.launch({
-    headless: true,
-    executablePath: CHROME_PATH,
-    args: PUPPETEER_ARGS,
-  });
-  const page = await browser.newPage();
-
-  let apiKey = '';
-  page.on('request', (req) => {
-    const url = req.url();
-    if (url.includes('algolia.net')) {
-      const match = url.match(/x-algolia-api-key=([^&]+)/);
-      if (match) apiKey = match[1];
-    }
-  });
-
-  await page.goto('https://www.ycombinator.com/companies', { waitUntil: 'networkidle2', timeout: 30000 });
-  await browser.close();
-  return apiKey;
-}
 
 async function scrapeFounders(browser, slug) {
   const page = await browser.newPage();
@@ -261,11 +240,115 @@ async function scrapeFounders(browser, slug) {
   }
 }
 
+// --- LinkedIn scraping ---
+const LINKEDIN_EMAIL = process.env.LINKEDIN_EMAIL;
+const LINKEDIN_PASSWORD = process.env.LINKEDIN_PASSWORD;
+
+async function loginToLinkedIn(browser) {
+  if (!LINKEDIN_EMAIL || !LINKEDIN_PASSWORD) return null;
+  const page = await browser.newPage();
+  try {
+    await page.goto('https://www.linkedin.com/login', { waitUntil: 'networkidle2', timeout: 20000 });
+    await page.type('#username', LINKEDIN_EMAIL, { delay: 50 });
+    await page.type('#password', LINKEDIN_PASSWORD, { delay: 50 });
+    await page.click('button[type="submit"]');
+    await page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 20000 });
+    // Check if login succeeded by looking for the feed or nav
+    const loggedIn = await page.evaluate(() => {
+      return !!document.querySelector('[data-test-global-nav]') || !!document.querySelector('.global-nav');
+    });
+    if (!loggedIn) {
+      console.error('LinkedIn login may have failed (possible verification required)');
+    }
+    await page.close();
+    return loggedIn;
+  } catch (err) {
+    console.error('LinkedIn login error:', err.message);
+    await page.close();
+    return false;
+  }
+}
+
+async function scrapeLinkedInProfile(browser, linkedinUrl) {
+  if (!linkedinUrl) return '';
+  const page = await browser.newPage();
+  try {
+    await page.goto(linkedinUrl, { waitUntil: 'networkidle2', timeout: 15000 });
+    const profile = await page.evaluate(() => {
+      const getText = (sel) => {
+        const el = document.querySelector(sel);
+        return el ? el.innerText.trim() : '';
+      };
+
+      const headline = getText('.text-body-medium.break-words') || getText('h2.mt1');
+      const about = getText('#about ~ div .inline-show-more-text') || '';
+
+      // Experience entries
+      const expSection = document.querySelector('#experience')?.closest('section');
+      const experiences = [];
+      if (expSection) {
+        const items = expSection.querySelectorAll('li.artdeco-list__item');
+        for (const item of [...items].slice(0, 5)) {
+          const text = item.innerText.trim().replace(/\n+/g, ' | ').substring(0, 200);
+          if (text) experiences.push(text);
+        }
+      }
+
+      // Education entries
+      const eduSection = document.querySelector('#education')?.closest('section');
+      const education = [];
+      if (eduSection) {
+        const items = eduSection.querySelectorAll('li.artdeco-list__item');
+        for (const item of [...items].slice(0, 3)) {
+          const text = item.innerText.trim().replace(/\n+/g, ' | ').substring(0, 150);
+          if (text) education.push(text);
+        }
+      }
+
+      return [
+        headline ? `Headline: ${headline}` : '',
+        about ? `About: ${about.substring(0, 500)}` : '',
+        experiences.length ? `Experience: ${experiences.join('; ')}` : '',
+        education.length ? `Education: ${education.join('; ')}` : '',
+      ].filter(Boolean).join('\n');
+    });
+    return profile;
+  } catch (err) {
+    console.error(`Error scraping LinkedIn ${linkedinUrl}:`, err.message);
+    return '';
+  } finally {
+    await page.close();
+  }
+}
+
+async function scrapeFounderLinkedIns(browser, founders, send) {
+  const foundersWithLinkedIn = founders.filter(f => f.linkedin);
+  if (foundersWithLinkedIn.length === 0) return;
+
+  for (let i = 0; i < foundersWithLinkedIn.length; i++) {
+    const f = foundersWithLinkedIn[i];
+    f.linkedinProfile = await scrapeLinkedInProfile(browser, f.linkedin);
+    if (send) {
+      send({
+        type: 'progress',
+        message: `Scraped LinkedIn: ${i + 1}/${foundersWithLinkedIn.length}`,
+        current: i + 1,
+        total: foundersWithLinkedIn.length,
+        phase: 'linkedin',
+      });
+    }
+  }
+}
+
 async function evaluateCompany(company) {
   const client = new Anthropic();
 
   const founderInfo = company.founders.length > 0
-    ? company.founders.map(f => `${f.name} (${f.title}) - ${f.bio}`).join('\n')
+    ? company.founders.map(f => {
+        let info = `${f.name} (${f.title}) - ${f.bio}`;
+        if (f.linkedinProfile) info += `\n  LinkedIn: ${f.linkedinProfile}`;
+        return info;
+      }).join('\n')
     : 'No founder info available';
 
   const websiteSection = company.websiteContent
@@ -365,19 +448,14 @@ app.post('/api/scrape', async (req, res) => {
   };
 
   try {
-    // Step 1: Get Algolia API key
-    send({ type: 'status', message: 'Getting API key from YC...' });
-    const apiKey = await getAlgoliaApiKey();
-    if (!apiKey) throw new Error('Could not extract Algolia API key');
-
-    // Step 2: Parse batch name from URL
+    // Step 1: Parse batch name from URL
     const batchName = parseBatchFromUrl(url);
     if (!batchName) throw new Error('Could not parse batch from URL. Use format like ?batch=W24 or ?batch=Winter+2024');
 
     send({ type: 'status', message: `Fetching companies for batch: ${batchName}...` });
 
-    // Step 3: Fetch companies from Algolia
-    const result = await algoliaQuery(apiKey, batchName);
+    // Step 2: Fetch companies from Algolia
+    const result = await algoliaQuery(ALGOLIA_API_KEY, batchName);
     let companies = result.results[0].hits || [];
 
     if (companies.length === 0) {
@@ -436,6 +514,31 @@ app.post('/api/scrape', async (req, res) => {
         total: companies.length,
         phase: 'websites',
       });
+    }
+
+    // Step 4c: Scrape LinkedIn profiles if credentials are configured
+    if (LINKEDIN_EMAIL && LINKEDIN_PASSWORD) {
+      send({ type: 'status', message: 'Logging into LinkedIn...' });
+      const loggedIn = await loginToLinkedIn(browser);
+      if (loggedIn) {
+        const allFounders = companies.flatMap(c => c.founders || []);
+        const foundersWithLI = allFounders.filter(f => f.linkedin);
+        send({ type: 'status', message: `Scraping ${foundersWithLI.length} LinkedIn profiles...` });
+        for (let i = 0; i < foundersWithLI.length; i++) {
+          foundersWithLI[i].linkedinProfile = await scrapeLinkedInProfile(browser, foundersWithLI[i].linkedin);
+          if ((i + 1) % 5 === 0 || i === foundersWithLI.length - 1) {
+            send({
+              type: 'progress',
+              message: `Scraped LinkedIn: ${i + 1}/${foundersWithLI.length}`,
+              current: i + 1,
+              total: foundersWithLI.length,
+              phase: 'linkedin',
+            });
+          }
+        }
+      } else {
+        send({ type: 'status', message: 'LinkedIn login failed, skipping profile scraping...' });
+      }
     }
 
     await browser.close();
@@ -677,7 +780,11 @@ function evaluateSPCCompany(company) {
   const client = new Anthropic();
 
   const founderInfo = company.founders && company.founders.length > 0
-    ? company.founders.map(f => `${f.name}${f.title ? ` (${f.title})` : ''} - ${f.bio || 'No bio'}`).join('\n')
+    ? company.founders.map(f => {
+        let info = `${f.name}${f.title ? ` (${f.title})` : ''} - ${f.bio || 'No bio'}`;
+        if (f.linkedinProfile) info += `\n  LinkedIn: ${f.linkedinProfile}`;
+        return info;
+      }).join('\n')
     : 'No founder info available';
 
   const websiteSection = company.websiteContent
@@ -843,6 +950,31 @@ app.post('/api/scrape-spc', async (req, res) => {
         total: newCompanies.length,
         phase: 'websites',
       });
+    }
+
+    // Step 3c: Scrape LinkedIn profiles if credentials are configured
+    if (LINKEDIN_EMAIL && LINKEDIN_PASSWORD && newCompanies.length > 0) {
+      send({ type: 'status', message: 'Logging into LinkedIn...' });
+      const loggedIn = await loginToLinkedIn(browser);
+      if (loggedIn) {
+        const allFounders = newCompanies.flatMap(c => c.founders || []);
+        const foundersWithLI = allFounders.filter(f => f.linkedin);
+        send({ type: 'status', message: `Scraping ${foundersWithLI.length} LinkedIn profiles...` });
+        for (let i = 0; i < foundersWithLI.length; i++) {
+          foundersWithLI[i].linkedinProfile = await scrapeLinkedInProfile(browser, foundersWithLI[i].linkedin);
+          if ((i + 1) % 5 === 0 || i === foundersWithLI.length - 1) {
+            send({
+              type: 'progress',
+              message: `Scraped LinkedIn: ${i + 1}/${foundersWithLI.length}`,
+              current: i + 1,
+              total: foundersWithLI.length,
+              phase: 'linkedin',
+            });
+          }
+        }
+      } else {
+        send({ type: 'status', message: 'LinkedIn login failed, skipping profile scraping...' });
+      }
     }
 
     await browser.close();
