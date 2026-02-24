@@ -205,21 +205,34 @@ async function scrapeFounders(browser, slug) {
     });
 
     const result = await page.evaluate(() => {
-      const cards = document.querySelectorAll('.ycdc-card-new');
+      // Find the "Active Founders" section and only scrape cards within it
+      let foundersContainer = null;
+      const allEls = document.querySelectorAll('*');
+      for (const el of allEls) {
+        if (el.childElementCount === 0 && el.textContent.trim() === 'Active Founders') {
+          // The founders cards are siblings of this element's parent
+          foundersContainer = el.parentElement;
+          break;
+        }
+      }
+
       const founders = [];
-      for (const card of cards) {
-        const text = card.innerText;
-        if (text.includes('Founded:') || text.includes('Batch:')) continue;
+      if (foundersContainer) {
+        const cards = foundersContainer.querySelectorAll('.ycdc-card-new');
+        for (const card of cards) {
+          const text = card.innerText;
+          if (text.includes('Founded:') || text.includes('Batch:')) continue;
 
-        const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
-        const name = lines[0] || '';
-        const title = lines[1] || '';
-        const bio = lines.slice(2).join(' ');
+          const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
+          const name = lines[0] || '';
+          const title = lines[1] || '';
+          const bio = lines.slice(2).join(' ');
 
-        const linkedinLink = card.querySelector('a[href*="linkedin.com/in"]');
-        const linkedin = linkedinLink ? linkedinLink.href : '';
+          const linkedinLink = card.querySelector('a[href*="linkedin.com/in"]');
+          const linkedin = linkedinLink ? linkedinLink.href : '';
 
-        if (name) founders.push({ name, title, linkedin, bio });
+          if (name) founders.push({ name, title, linkedin, bio });
+        }
       }
 
       // Extract company website URL from the page
