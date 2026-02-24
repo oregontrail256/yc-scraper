@@ -89,6 +89,14 @@
       <option value="LEAN PASS">LEAN PASS</option>
       <option value="PASS">PASS</option>
     </select>
+    <label>Date:</label>
+    <select id="filter-date" onchange="loadCompanies()">
+      <option value="">All</option>
+      <option value="today">Today</option>
+      <option value="7d">Last 7 days</option>
+      <option value="30d">Last 30 days</option>
+      <option value="90d">Last 90 days</option>
+    </select>
     <span class="company-count" id="company-count"></span>
   </div>
   <div class="clear-section">
@@ -245,7 +253,21 @@
       if (rec) url += `recommendation=${encodeURIComponent(rec)}&`;
 
       const resp = await fetch(url);
-      const companies = await resp.json();
+      let companies = await resp.json();
+
+      const dateFilter = document.getElementById('filter-date').value;
+      if (dateFilter) {
+        const now = new Date();
+        let cutoff;
+        if (dateFilter === 'today') {
+          cutoff = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+        } else {
+          const days = parseInt(dateFilter);
+          cutoff = new Date(now.getTime() - days * 24 * 60 * 60 * 1000);
+        }
+        companies = companies.filter(c => c.evaluatedAt && new Date(c.evaluatedAt) >= cutoff);
+      }
+
       const tbody = document.getElementById('companies-body');
       const countEl = document.getElementById('company-count');
       countEl.textContent = `${companies.length} companies`;

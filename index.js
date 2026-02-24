@@ -13,6 +13,7 @@ if (!globalThis.FormData) {
 }
 require('dotenv').config();
 const express = require('express');
+const crypto = require('crypto');
 const puppeteer = require('puppeteer-core');
 const AnthropicModule = require('@anthropic-ai/sdk');
 const Anthropic = AnthropicModule.default || AnthropicModule;
@@ -54,6 +55,57 @@ function saveCompaniesDB(data) {
 
 const app = express();
 app.use(express.json());
+
+// --- Auth middleware ---
+const APP_PASSWORD = process.env.APP_PASSWORD;
+
+function hashPassword(password) {
+  return crypto.createHash('sha256').update(password).digest('hex');
+}
+
+if (APP_PASSWORD) {
+  const passwordHash = hashPassword(APP_PASSWORD);
+
+  // Login endpoint (must be before auth middleware)
+  app.post('/api/login', (req, res) => {
+    const { password } = req.body;
+    if (!password || hashPassword(password) !== passwordHash) {
+      return res.status(401).json({ error: 'Invalid password' });
+    }
+    res.cookie('session', passwordHash, {
+      httpOnly: true,
+      sameSite: 'lax',
+      maxAge: 30 * 24 * 60 * 60 * 1000, // 30 days
+    });
+    res.json({ ok: true });
+  });
+
+  // Serve login page without auth
+  app.get('/login.html', (req, res) => {
+    res.sendFile(path.join(__dirname, 'public', 'login.html'));
+  });
+
+  // Auth check for everything else
+  app.use((req, res, next) => {
+    const cookies = {};
+    (req.headers.cookie || '').split(';').forEach(c => {
+      const [key, ...rest] = c.trim().split('=');
+      if (key) cookies[key] = rest.join('=');
+    });
+    const sessionValue = cookies.session;
+
+    if (sessionValue === passwordHash) {
+      return next();
+    }
+
+    // API routes get 401, page requests get redirected
+    if (req.path.startsWith('/api/')) {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+    return res.redirect('/login.html');
+  });
+}
+
 app.use(express.static('public'));
 
 const INVESTMENT_FRAMEWORK = fs.readFileSync(
@@ -394,27 +446,25 @@ app.post('/api/scrape', async (req, res) => {
       });
     }
 
-    // Step 5b: Save evaluations to unified store (non-test only)
-    if (!test) {
-      const db = loadCompaniesDB();
-      for (const c of companies) {
-        const { recommendation, explanation } = parseEvaluation(c.evaluation);
-        db[`yc:${c.slug}`] = {
-          source: 'yc',
-          name: c.name,
-          slug: c.slug,
-          url: `https://www.ycombinator.com/companies/${c.slug}`,
-          description: c.one_liner || (c.long_description || '').slice(0, 300),
-          founders: (c.founders || []).map(f => ({ name: f.name, title: f.title, linkedin: f.linkedin })),
-          websiteUrl: c.websiteUrl || c.website || '',
-          recommendation,
-          evaluation: explanation,
-          batch: batchName,
-          evaluatedAt: new Date().toISOString(),
-        };
-      }
-      saveCompaniesDB(db);
+    // Step 5b: Save evaluations to unified store
+    const db = loadCompaniesDB();
+    for (const c of companies) {
+      const { recommendation, explanation } = parseEvaluation(c.evaluation);
+      db[`yc:${c.slug}`] = {
+        source: 'yc',
+        name: c.name,
+        slug: c.slug,
+        url: `https://www.ycombinator.com/companies/${c.slug}`,
+        description: c.one_liner || (c.long_description || '').slice(0, 300),
+        founders: (c.founders || []).map(f => ({ name: f.name, title: f.title, linkedin: f.linkedin })),
+        websiteUrl: c.websiteUrl || c.website || '',
+        recommendation,
+        evaluation: explanation,
+        batch: batchName,
+        evaluatedAt: new Date().toISOString(),
+      };
     }
+    saveCompaniesDB(db);
 
     // Step 6: Generate CSV and save to file
     const csv = toCSV(companies);
@@ -519,73 +569,44 @@ async function scrapeSPCCompanyPage(browser, slug) {
     });
 
     const data = await page.evaluate(() => {
-      const getText = (sel) => {
-        const el = document.querySelector(sel);
-        return el ? el.innerText.trim() : '';
-      };
-
-      // Get all text content to parse
-      const body = document.body.innerText;
-
-      // Find founder info - look for sections with bios and LinkedIn links
-      const allLinks = [...document.querySelectorAll('a')];
-      const linkedinLinks = allLinks
-        .filter(a => (a.href || '').includes('linkedin.com'))
-        .map(a => a.href);
-
-      // Get the main description - usually a prominent paragraph
+      // Get the main description from paragraphs
       const paragraphs = [...document.querySelectorAll('p')];
       const description = paragraphs
         .map(p => p.innerText.trim())
         .filter(t => t.length > 40)
         .join(' ');
 
-      // Get metadata from filter-style links
-      const filterLinks = [...document.querySelectorAll('a')];
-      const sector = filterLinks
-        .find(a => {
-          const href = a.getAttribute('href') || '';
-          return href.includes('sector=') || href.includes('industry=');
-        });
+      // Get sector from filter-style links
+      const allLinks = [...document.querySelectorAll('a')];
+      const sector = allLinks.find(a => {
+        const href = a.getAttribute('href') || '';
+        return href.includes('sector=') || href.includes('industry=');
+      });
       const sectorText = sector ? sector.innerText.trim() : '';
 
-      // Founder names/bios - look for heading elements near LinkedIn links
+      // Extract founders from the structured Webflow CMS elements
       const founders = [];
-      // Look for sections that contain founder info
-      const headings = [...document.querySelectorAll('h2, h3, h4, h5')];
-      for (const h of headings) {
-        const name = h.innerText.trim();
-        // Skip generic headings
-        if (!name || name.length > 50 || name.toUpperCase() === name && name.length > 15) continue;
-        if (['OTHER INVESTORS', 'JOBS', 'RETURN TO COMPANIES', 'COMPANIES'].includes(name.toUpperCase())) continue;
-
-        // Check if there's a bio near this heading
-        let bio = '';
-        let sibling = h.nextElementSibling;
-        while (sibling && !['H2','H3','H4','H5'].includes(sibling.tagName)) {
-          const text = sibling.innerText?.trim();
-          if (text && text.length > 20) {
-            bio = text;
-            break;
-          }
-          sibling = sibling.nextElementSibling;
-        }
-
-        // Check if there's a title in parentheses or as subtitle
-        const titleMatch = name.match(/^(.+?)\s*[\(\-–]\s*(.+?)[\)\s]*$/);
-        if (titleMatch) {
-          founders.push({ name: titleMatch[1].trim(), title: titleMatch[2].trim(), bio, linkedin: '' });
-        } else {
+      const founderCards = document.querySelectorAll('.company-founders');
+      for (const card of founderCards) {
+        const nameEl = card.querySelector('.text-block-3');
+        const bioEl = card.querySelector('.text-block-4');
+        const name = nameEl ? nameEl.innerText.trim() : '';
+        const bio = bioEl ? bioEl.innerText.trim() : '';
+        if (name) {
           founders.push({ name, title: '', bio, linkedin: '' });
         }
       }
 
-      // Match LinkedIn links to founders
-      for (let i = 0; i < Math.min(founders.length, linkedinLinks.length); i++) {
-        founders[i].linkedin = linkedinLinks[i];
+      // Get LinkedIn links within the founders section
+      const foundersSection = document.querySelector('.company-founders')?.closest('.section-title-block');
+      if (foundersSection) {
+        const linkedinLinks = [...foundersSection.querySelectorAll('a[href*="linkedin.com/in"]')];
+        for (let i = 0; i < Math.min(founders.length, linkedinLinks.length); i++) {
+          founders[i].linkedin = linkedinLinks[i].href;
+        }
       }
 
-      // Find the company website link (external link, not SPC/LinkedIn/Twitter)
+      // Find the company website link (external, not SPC/LinkedIn/Twitter)
       const websiteLink = allLinks.find(a => {
         const href = a.href || '';
         return href.startsWith('http') &&
@@ -596,7 +617,7 @@ async function scrapeSPCCompanyPage(browser, slug) {
       });
       const websiteUrl = websiteLink ? websiteLink.href : '';
 
-      return { description, sector: sectorText, founders, linkedinLinks, websiteUrl };
+      return { description, sector: sectorText, founders, linkedinLinks: [], websiteUrl };
     });
 
     return data;
