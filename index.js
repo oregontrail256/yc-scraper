@@ -861,7 +861,7 @@ app.post('/api/scrape-spc', async (req, res) => {
             evaluatedAt: new Date().toISOString(),
           };
         });
-        if (!test) saveCompaniesDB(db);
+        saveCompaniesDB(db);
         send({
           type: 'progress',
           message: `Evaluated: ${Math.min(i + evalBatchSize, newCompanies.length)}/${newCompanies.length}`,

@@ -52,14 +52,28 @@
 
   <h2 style="margin-top:10px;margin-bottom:8px">YC Batch</h2>
   <div class="input-row">
-    <input type="text" id="url" placeholder="https://www.ycombinator.com/companies?batch=W25" />
+    <select id="yc-batch">
+      <option value="">Select batch...</option>
+      <option value="https://www.ycombinator.com/companies?batch=Summer%202026">Summer 2026</option>
+      <option value="https://www.ycombinator.com/companies?batch=Spring%202026">Spring 2026</option>
+      <option value="https://www.ycombinator.com/companies?batch=Winter%202026">Winter 2026</option>
+      <option value="https://www.ycombinator.com/companies?batch=Fall%202025">Fall 2025</option>
+      <option value="https://www.ycombinator.com/companies?batch=Summer%202025">Summer 2025</option>
+      <option value="https://www.ycombinator.com/companies?batch=Spring%202025">Spring 2025</option>
+      <option value="https://www.ycombinator.com/companies?batch=Winter%202025">Winter 2025</option>
+    </select>
     <button id="scrape-btn" onclick="startScrape(false)">Scrape</button>
     <button id="test-btn" onclick="startScrape(true)" style="background:#666">Test (20)</button>
   </div>
 
   <h2 style="margin-bottom:8px">South Park Commons</h2>
   <div class="input-row">
-    <input type="text" id="spc-year" placeholder="2024" style="max-width:120px" />
+    <select id="spc-year" style="max-width:120px">
+      <option value="">Select year...</option>
+      <option value="2026">2026</option>
+      <option value="2025">2025</option>
+      <option value="2024">2024</option>
+    </select>
     <button id="spc-scrape-btn" onclick="startSPCScrape(false)" style="background:#2d6a4f">Scrape</button>
     <button id="spc-test-btn" onclick="startSPCScrape(true)" style="background:#666">Test (5)</button>
   </div>
@@ -196,14 +210,14 @@
     }
 
     function startScrape(test) {
-      const url = document.getElementById('url').value.trim();
-      if (!url) return alert('Please enter a URL');
+      const url = document.getElementById('yc-batch').value;
+      if (!url) return alert('Please select a batch');
       streamSSE('/api/scrape', { url, test });
     }
 
     function startSPCScrape(test) {
-      const year = document.getElementById('spc-year').value.trim();
-      if (!year || !/^\d{4}$/.test(year)) return alert('Please enter a valid year (e.g. 2024)');
+      const year = document.getElementById('spc-year').value;
+      if (!year) return alert('Please select a year');
       streamSSE('/api/scrape-spc', { year: parseInt(year), test });
     }
 
