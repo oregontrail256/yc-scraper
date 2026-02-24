@@ -20,6 +20,12 @@ const fs = require('fs');
 const path = require('path');
 const https = require('https');
 
+const IS_CONTAINER = !!process.env.CHROME_EXECUTABLE_PATH;
+const CHROME_PATH = process.env.CHROME_EXECUTABLE_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const PUPPETEER_ARGS = IS_CONTAINER
+  ? ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
+  : [];
+
 const RESULTS_DIR = path.join(__dirname, 'results');
 if (!fs.existsSync(RESULTS_DIR)) fs.mkdirSync(RESULTS_DIR);
 
@@ -119,7 +125,8 @@ async function getAlgoliaApiKey() {
   // Extract the Algolia API key from the YC page (it's embedded in the JS)
   const browser = await puppeteer.launch({
     headless: true,
-    executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    executablePath: CHROME_PATH,
+    args: PUPPETEER_ARGS,
   });
   const page = await browser.newPage();
 
@@ -322,7 +329,8 @@ app.post('/api/scrape', async (req, res) => {
     // Step 4: Scrape founder info from individual pages
     const browser = await puppeteer.launch({
       headless: true,
-      executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      executablePath: CHROME_PATH,
+      args: PUPPETEER_ARGS,
     });
 
     // Scrape founders in parallel batches of 20
@@ -723,7 +731,8 @@ app.post('/api/scrape-spc', async (req, res) => {
     send({ type: 'status', message: `Scraping SPC companies for ${year}...` });
     const browser = await puppeteer.launch({
       headless: true,
-      executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      executablePath: CHROME_PATH,
+      args: PUPPETEER_ARGS,
     });
 
     let companies = await scrapeSPCCompanies(browser, year, send);
